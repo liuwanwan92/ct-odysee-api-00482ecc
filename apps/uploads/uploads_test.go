@@ -483,3 +483,69 @@ func TestCORSWildcardOrigin(t *testing.T) {
 func TestUploadSuite(t *testing.T) {
 	suite.Run(t, new(uploadSuite))
 }
+
+// TestGetStaleCompletedUploads verifies the SQL query that finds orphaned
+// uploads in 'completed' status. This is used by the reconciliation goroutine.
+func (s *uploadSuite) TestGetStaleCompletedUploads() {
+	queries := database.New(s.db)
+	ctx := context.Background()
+
+	userID := int32(randomdata.Number(1, 1000000))
+
+	// Create a fresh upload and mark it completed.
+	upload, err := queries.CreateUpload(ctx, database.CreateUploadParams{
+		ID:     randomdata.Alphanumeric(32),
+		UserID: userID,
+		Size:   1024,
+	})
+	s.Require().NoError(err)
+
+	err = queries.MarkUploadCompleted(ctx, database.MarkUploadCompletedParams{
+		UserID:   userID,
+		ID:       upload.ID,
+		Filename: "test.mp4",
+		Key:      "test-key-123",
+	})
+	s.Require().NoError(err)
+
+	// With a very short interval, the upload should NOT be stale yet
+	// (it was just completed).
+	stale, err := queries.GetStaleCompletedUploads(ctx, "1 hour")
+	s.Require().NoError(err)
+	// Filter to our upload.
+	var found bool
+	for _, u := range stale {
+		if u.ID == upload.ID {
+			found = true
+			s.Equal(userID, u.UserID)
+			s.Equal("test.mp4", u.Filename)
+			s.Equal("test-key-123", u.Key)
+		}
+	}
+	// Should NOT be found with 1-hour threshold since it was just created.
+	s.False(found, "freshly completed upload should not be stale with 1h threshold")
+
+	// With a 0-second interval, the upload SHOULD be found.
+	stale, err = queries.GetStaleCompletedUploads(ctx, "0 seconds")
+	s.Require().NoError(err)
+	found = false
+	for _, u := range stale {
+		if u.ID == upload.ID {
+			found = true
+		}
+	}
+	s.True(found, "upload should be found with 0-second threshold")
+
+	// After marking as processed, it should NOT be found.
+	err = queries.MarkUploadProcessed(ctx, database.MarkUploadProcessedParams{
+		ID:     upload.ID,
+		SDHash: "abc123",
+	})
+	s.Require().NoError(err)
+
+	stale, err = queries.GetStaleCompletedUploads(ctx, "0 seconds")
+	s.Require().NoError(err)
+	for _, u := range stale {
+		s.NotEqual(upload.ID, u.ID, "processed upload should not appear in stale list")
+	}
+}

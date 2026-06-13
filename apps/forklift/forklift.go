@@ -206,13 +206,27 @@ func (l *Launcher) Build() (*queue.Queue, error) {
 	store.SetWorkers(l.reflectorWorkers)
 	l.logger.Info("reflector store initialized")
 
+	// Construct Forklift before the queue so we can pass RetryDelay to the queue constructor.
+	forklift := &Forklift{
+		analyzer:      analyzer,
+		blobPath:      l.blobPath,
+		logger:        l.logger,
+		retriever:     l.retriever,
+		httpRetriever: l.httpRetriever,
+		store:         store,
+		queries:       database.New(l.db),
+	}
+	l.forklift = forklift
+
 	taskQueue, err := queue.NewWithResponses(
 		l.requestsConnURL, l.responsesConnURL,
 		queue.WithConcurrency(l.concurrency),
-		queue.WithLogger(l.logger))
+		queue.WithLogger(l.logger),
+		queue.WithDelayFunc(forklift.RetryDelay))
 	if err != nil {
 		return nil, fmt.Errorf("unable to initialize queue: %w", err)
 	}
+	forklift.queue = taskQueue
 
 	if l.metricsAddress != "" {
 		listener, err := net.Listen("tcp", ":8080") // adjust arguments as needed.
@@ -234,17 +248,6 @@ func (l *Launcher) Build() (*queue.Queue, error) {
 	}
 	l.logger.Info("metrics server launched", "addr", l.metricsAddress)
 
-	forklift := &Forklift{
-		analyzer:      analyzer,
-		blobPath:      l.blobPath,
-		logger:        l.logger,
-		retriever:     l.retriever,
-		httpRetriever: l.httpRetriever,
-		store:         store,
-		queries:       database.New(l.db),
-		queue:         taskQueue,
-	}
-	l.forklift = forklift
 	taskQueue.AddHandler(tasks.ForkliftUploadIncoming, forklift.HandleUpload)
 	taskQueue.AddHandler(tasks.ForkliftURLIncoming, forklift.HandleURL)
 	l.logger.Info("forklift initialized")
@@ -269,7 +272,8 @@ func (f *Forklift) HandleUpload(ctx context.Context, task *asynq.Task) error {
 	}
 
 	log := logging.TracedLogger(f.logger, payload)
-	log.Debug("task received")
+	log.Info("forklift: processing started",
+		"source", "s3", "key", payload.FileLocation.Key)
 
 	localFile, err := f.retriever.Retrieve(context.TODO(), payload.UploadID, payload.FileLocation)
 	if err != nil {
@@ -278,7 +282,7 @@ func (f *Forklift) HandleUpload(ctx context.Context, task *asynq.Task) error {
 	}
 	defer localFile.Cleanup()
 	observeDuration(LabelRetrieve, start)
-	log.Debug("file retrieved", "location", payload.FileLocation, "size", localFile.Size, "seconds", time.Since(start).Seconds())
+	log.Info("forklift: file retrieved", "size", localFile.Size, "seconds", time.Since(start).Seconds())
 
 	blobPath := path.Join(f.blobPath, localFile.Name)
 	if err != nil {
@@ -300,7 +304,7 @@ func (f *Forklift) HandleUpload(ctx context.Context, task *asynq.Task) error {
 		log.Warn("file analysis failed", "err", err, "file", localFile.Name)
 		return err
 	}
-	log.Debug("file analyzed", "result", info, "err", err)
+	log.Info("forklift: file analyzed", "media_type", info.MediaType.MIME, "result", info, "err", err)
 
 	src := blobs.NewSource(localFile.Name, blobPath, payload.FileName)
 	start = time.Now()
@@ -316,7 +320,7 @@ func (f *Forklift) HandleUpload(ctx context.Context, task *asynq.Task) error {
 	sdHash := hex.EncodeToString(streamSource.GetSdHash())
 
 	log = log.With("sd_hash", sdHash)
-	log.Debug("stream created", "seconds", time.Since(start).Seconds())
+	log.Info("forklift: stream created", "seconds", time.Since(start).Seconds())
 
 	start = time.Now()
 	log.Debug("starting upload")
@@ -333,7 +337,7 @@ func (f *Forklift) HandleUpload(ctx context.Context, task *asynq.Task) error {
 		log.Warn(ErrReflector.Error(), "err_count", summary.Err, "blobs_path", f.blobPath)
 		return ErrReflector
 	}
-	log.Debug("stream blobs uploaded", "seconds", time.Since(start).Seconds())
+	log.Info("forklift: reflector upload complete", "seconds", time.Since(start).Seconds())
 
 	meta := tasks.UploadMeta{
 		Hash:      hex.EncodeToString(streamSource.GetHash()),
@@ -368,7 +372,8 @@ func (f *Forklift) HandleUpload(ctx context.Context, task *asynq.Task) error {
 		log.Error("failed to mark upload as processed", "err", err)
 		return err
 	}
-	log.Debug("upload processed")
+	log.Info("forklift: processing complete",
+		"sd_hash", sdHash, "duration_ms", time.Since(start).Milliseconds())
 
 	defer func() {
 		err := f.retriever.Delete(context.TODO(), payload.FileLocation)
@@ -386,7 +391,7 @@ func (f *Forklift) HandleUpload(ctx context.Context, task *asynq.Task) error {
 		log.Error("merge request failed, bus error", "err", err)
 		return err
 	}
-	log.Debug("forklift done")
+	log.Info("forklift: done notification sent")
 
 	return nil
 }
@@ -409,7 +414,7 @@ func (f *Forklift) HandleURL(ctx context.Context, task *asynq.Task) error {
 	}
 
 	log := logging.TracedLogger(f.logger, payload)
-	log.Debug("task received")
+	log.Info("forklift: URL processing started", "url", payload.FileLocation.URL)
 
 	localFile, err := f.httpRetriever.Retrieve(context.TODO(), payload.UploadID, payload.FileLocation)
 	if err != nil {
@@ -418,7 +423,7 @@ func (f *Forklift) HandleURL(ctx context.Context, task *asynq.Task) error {
 	}
 	defer localFile.Cleanup()
 	observeDuration(LabelRetrieve, start)
-	log.Debug("file retrieved", "location", payload.FileLocation, "size", localFile.Size, "seconds", time.Since(start).Seconds())
+	log.Info("forklift: file retrieved", "size", localFile.Size, "seconds", time.Since(start).Seconds())
 
 	blobPath := path.Join(f.blobPath, localFile.Name)
 	if err != nil {
@@ -440,7 +445,7 @@ func (f *Forklift) HandleURL(ctx context.Context, task *asynq.Task) error {
 		log.Warn("file analysis failed", "err", err, "file", localFile.Name)
 		return err
 	}
-	log.Debug("file analyzed", "result", info, "err", err)
+	log.Info("forklift: file analyzed", "media_type", info.MediaType.MIME, "result", info, "err", err)
 
 	src := blobs.NewSource(localFile.Name, blobPath, payload.FileName)
 	start = time.Now()
@@ -456,7 +461,7 @@ func (f *Forklift) HandleURL(ctx context.Context, task *asynq.Task) error {
 	sdHash := hex.EncodeToString(streamSource.GetSdHash())
 
 	log = log.With("sd_hash", sdHash)
-	log.Debug("stream created", "seconds", time.Since(start).Seconds())
+	log.Info("forklift: stream created", "seconds", time.Since(start).Seconds())
 
 	start = time.Now()
 	log.Debug("starting upload")
@@ -473,7 +478,7 @@ func (f *Forklift) HandleURL(ctx context.Context, task *asynq.Task) error {
 		log.Warn(ErrReflector.Error(), "err_count", summary.Err, "blobs_path", f.blobPath)
 		return ErrReflector
 	}
-	log.Debug("stream blobs uploaded", "seconds", time.Since(start).Seconds())
+	log.Info("forklift: reflector upload complete", "seconds", time.Since(start).Seconds())
 
 	meta := tasks.UploadMeta{
 		Hash:      hex.EncodeToString(streamSource.GetHash()),
@@ -508,7 +513,8 @@ func (f *Forklift) HandleURL(ctx context.Context, task *asynq.Task) error {
 		log.Error("failed to mark upload as processed", "err", err)
 		return err
 	}
-	log.Debug("upload processed")
+	log.Info("forklift: URL processing complete",
+		"sd_hash", sdHash, "duration_ms", time.Since(start).Milliseconds())
 
 	err = f.queue.SendResponse(tasks.ForkliftUploadDone, tasks.ForkliftUploadDonePayload{
 		UploadID: payload.UploadID,
@@ -519,7 +525,7 @@ func (f *Forklift) HandleURL(ctx context.Context, task *asynq.Task) error {
 		log.Error("merge request failed, bus error", "err", err)
 		return err
 	}
-	log.Debug("forklift done")
+	log.Info("forklift: done notification sent")
 
 	return nil
 }

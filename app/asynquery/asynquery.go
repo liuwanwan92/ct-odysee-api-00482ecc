@@ -214,7 +214,9 @@ func (m *CallManager) callUploadTx(userID int, uploadID string, deferRun bool, r
 		if cErr != nil {
 			return nil, false, fmt.Errorf("commit tx: %w", cErr)
 		}
-		m.logger.Info("late defer is a no-op", "id", aq.ID, "user_id", userID, "status", aq.Status, "ready_to_run", aq.ReadyToRun)
+		m.logger.Info("callUploadTx: late defer is a no-op",
+			"id", aq.ID, "user_id", userID, "upload_id", uploadID,
+			"status", aq.Status, "ready_to_run", aq.ReadyToRun)
 		return aq, false, nil
 	}
 
@@ -254,7 +256,11 @@ func (m *CallManager) callUploadTx(userID int, uploadID string, deferRun bool, r
 			return nil, false, fmt.Errorf("commit tx: %w", cErr)
 		}
 		if !shouldEnqueue {
-			m.logger.Info("query committed, awaiting forklift", "id", aq.ID, "user_id", userID)
+			m.logger.Info("callUploadTx: draft promoted to ready, awaiting forklift",
+				"id", aq.ID, "user_id", userID, "upload_id", uploadID)
+		} else {
+			m.logger.Info("callUploadTx: draft promoted, file ready — will enqueue",
+				"id", aq.ID, "user_id", userID, "upload_id", uploadID)
 		}
 		return aq, shouldEnqueue, nil
 
@@ -273,7 +279,8 @@ func (m *CallManager) callUploadTx(userID int, uploadID string, deferRun bool, r
 		if cErr != nil {
 			return nil, false, fmt.Errorf("commit tx: %w", cErr)
 		}
-		m.logger.Info("query added (after failed)", "id", newAq.ID, "user_id", userID, "upload_id", uploadID)
+		m.logger.Info("callUploadTx: creating new record after previous failure",
+			"old_id", aq.ID, "new_id", newAq.ID, "user_id", userID, "upload_id", uploadID)
 		return newAq, false, nil
 
 	default:
@@ -328,9 +335,13 @@ func (m *CallManager) handleMergeTx(payload tasks.ForkliftUploadDonePayload, log
 	).One(tx)
 	if err != nil {
 		txRollback(tx)
-		log.Info("error getting query record", "err", err)
+		log.Info("handleMergeTx: error getting query record", "err", err, "upload_id", payload.UploadID)
 		return nil, false, err
 	}
+
+	log.Info("handleMergeTx: record loaded",
+		"id", aq.ID, "upload_id", payload.UploadID,
+		"status", aq.Status, "ready_to_run", aq.ReadyToRun, "file_ready", aq.FileReady)
 
 	if !aq.ReadyToRun {
 		metaJSON, mErr := json.Marshal(payload.Meta)
@@ -356,7 +367,8 @@ func (m *CallManager) handleMergeTx(payload tasks.ForkliftUploadDonePayload, log
 		if cErr != nil {
 			return nil, false, fmt.Errorf("commit tx: %w", cErr)
 		}
-		log.Info("file_ready stored, awaiting commit", "id", aq.ID)
+		log.Info("handleMergeTx: file_ready stored, awaiting commit signal",
+			"id", aq.ID, "upload_id", payload.UploadID)
 		return aq, false, nil
 	}
 
@@ -365,7 +377,8 @@ func (m *CallManager) handleMergeTx(payload tasks.ForkliftUploadDonePayload, log
 		if cErr != nil {
 			return nil, false, fmt.Errorf("commit tx: %w", cErr)
 		}
-		log.Debug("dropping forklift:upload:done for already-succeeded row", "id", aq.ID)
+		log.Info("handleMergeTx: dropping done-event for already-succeeded record",
+			"id", aq.ID, "upload_id", payload.UploadID)
 		return aq, false, nil
 	}
 
@@ -373,6 +386,8 @@ func (m *CallManager) handleMergeTx(payload tasks.ForkliftUploadDonePayload, log
 	if cErr != nil {
 		return nil, false, fmt.Errorf("commit tx: %w", cErr)
 	}
+	log.Info("handleMergeTx: ready to fire SDK call",
+		"id", aq.ID, "upload_id", payload.UploadID)
 	return aq, true, nil
 }
 
@@ -472,32 +487,37 @@ func (m *CallManager) robustCall(ctx context.Context, aq *models.Asynquery, patc
 
 	if err != nil {
 		QueriesFailed.Inc()
-		log.Warn("asynquery request failed", "err", err)
+		log.Warn("SDK network error, will retry",
+			"err", err, "query_id", aq.ID, "user_id", aq.UserID,
+			"sdk_address", sdkAddress, "method", request.Method)
 		monitor.ErrorToSentry(fmt.Errorf("asynquery request failed: %w", err), map[string]string{
 			"user_id":  fmt.Sprintf("%d", u.ID),
 			"endpoint": sdkAddress,
 			"method":   request.Method,
 		})
 
-		err := m.finalizeQueryRecord(ctx, aq.ID, nil, err.Error())
-		if err != nil {
-			log.Warn("failed to finalize asynquery record", "err", err)
+		fErr := m.finalizeQueryRecord(ctx, aq.ID, nil, err.Error())
+		if fErr != nil {
+			log.Warn("failed to finalize asynquery record after network error", "err", fErr, "query_id", aq.ID)
 		}
 		return sdkNetError
 	}
 
 	if res.Error != nil {
 		QueriesErrored.Inc()
-		log.Warn(sdkClientError.Error(), "err", res.Error.Message)
-		m.finalizeQueryRecord(ctx, aq.ID, res, res.Error.Message)
-		if err != nil {
-			log.Warn("failed to finalize query record", "err", err)
-			return err
+		log.Warn(sdkClientError.Error(), "err", res.Error.Message, "query_id", aq.ID, "user_id", aq.UserID)
+		fErr := m.finalizeQueryRecord(ctx, aq.ID, res, res.Error.Message)
+		if fErr != nil {
+			log.Error("failed to finalize query record after RPC error",
+				"err", fErr, "query_id", aq.ID, "user_id", aq.UserID, "rpc_error", res.Error.Message)
+			return fErr
 		}
 		return asynq.SkipRetry
 	}
 	QueriesCompleted.Inc()
-	log.Info("async query completed", "query_id", aq.ID)
+	log.Info("async query completed successfully",
+		"query_id", aq.ID, "user_id", aq.UserID,
+		"method", request.Method, "duration_ms", time.Since(t).Milliseconds())
 	err = m.finalizeQueryRecord(ctx, aq.ID, res, "")
 	if err != nil {
 		log.Warn("failed to finalize query record", "err", err)

@@ -113,6 +113,50 @@ func (q *Queries) GetUpload(ctx context.Context, arg GetUploadParams) (Upload, e
 	return i, err
 }
 
+const getStaleCompletedUploads = `-- name: GetStaleCompletedUploads :many
+SELECT id, user_id, filename, key
+FROM uploads
+WHERE status = 'completed'
+  AND updated_at < NOW() - $1::interval
+ORDER BY updated_at ASC
+LIMIT 100
+`
+
+type GetStaleCompletedUploadsRow struct {
+	ID       string
+	UserID   int32
+	Filename string
+	Key      string
+}
+
+func (q *Queries) GetStaleCompletedUploads(ctx context.Context, interval string) ([]GetStaleCompletedUploadsRow, error) {
+	rows, err := q.db.QueryContext(ctx, getStaleCompletedUploads, interval)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetStaleCompletedUploadsRow
+	for rows.Next() {
+		var i GetStaleCompletedUploadsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.Filename,
+			&i.Key,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markUploadCompleted = `-- name: MarkUploadCompleted :exec
 UPDATE uploads SET
     updated_at = NOW(),

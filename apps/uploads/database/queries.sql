@@ -38,6 +38,14 @@ UPDATE uploads SET
     meta = $3
 WHERE id = $1;
 
+-- name: GetStaleCompletedUploads :many
+SELECT id, user_id, filename, key
+FROM uploads
+WHERE status = 'completed'
+  AND updated_at < NOW() - $1::interval
+ORDER BY updated_at ASC
+LIMIT 100;
+
 -- name: CreateURL :one
 INSERT INTO urls (
     id, user_id, url, filename, size, sd_hash, status

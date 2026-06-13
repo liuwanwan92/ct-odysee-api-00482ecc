@@ -240,3 +240,61 @@ func fileExists(client *s3.Client, bucket string, key string) bool {
 
 	return true
 }
+
+// TestRetryDelay verifies the custom retry backoff for different error types.
+func TestRetryDelay(t *testing.T) {
+	f := &Forklift{}
+
+	tests := []struct {
+		name     string
+		attempt  int
+		err      error
+		expected time.Duration
+	}{
+		{
+			name:     "default error, first attempt",
+			attempt:  1,
+			err:      errors.New("some error"),
+			expected: 10 * time.Second,
+		},
+		{
+			name:     "reflector error, first attempt",
+			attempt:  1,
+			err:      ErrReflector,
+			expected: 1 * time.Minute,
+		},
+		{
+			name:     "reflector error, third attempt",
+			attempt:  3,
+			err:      ErrReflector,
+			expected: 3 * time.Minute,
+		},
+		{
+			name:     "wrapped reflector error",
+			attempt:  2,
+			err:      fmt.Errorf("upload failed: %w", ErrReflector),
+			expected: 2 * time.Minute,
+		},
+		{
+			name:     "reflector error, fifth attempt",
+			attempt:  5,
+			err:      ErrReflector,
+			expected: 5 * time.Minute,
+		},
+		{
+			name:     "default error, tenth attempt",
+			attempt:  10,
+			err:      errors.New("timeout"),
+			expected: 10 * time.Second,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := f.RetryDelay(tt.attempt, tt.err, nil)
+			if d != tt.expected {
+				t.Errorf("RetryDelay(%d, %v) = %v, want %v", tt.attempt, tt.err, d, tt.expected)
+			}
+		})
+	}
+}
