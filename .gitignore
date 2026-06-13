@@ -1,0 +1,10 @@
+.idea/
+/assets/bindata.go
+/assets/static/app
+/dist/
+coverage.*
+secrets.env
+/token_privkey.rsa
+**/dist/
+**/rundata/
+token_privkey.*
