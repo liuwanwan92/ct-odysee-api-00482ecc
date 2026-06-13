@@ -1,0 +1,8 @@
+[psql]
+  host   = "localhost"
+  port   = 5432
+  user   = "postgres"
+  pass   = "odyseeteam"
+  dbname = "oapi"
+  blacklist = ["migrations", "other"]
+  sslmode = "disable"
