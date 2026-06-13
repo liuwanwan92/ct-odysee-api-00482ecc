@@ -26,6 +26,8 @@ const (
 	StatusAuthError          = "auth_error"
 	StatusUploadTokenCreated = "upload_token_created"
 	StatusQueryCreated       = "query_created"
+
+	staleQueryThreshold = 5 * time.Minute
 )
 
 type QueryHandler struct {
@@ -167,6 +169,17 @@ func (h QueryHandler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("X-Asynquery-Status", aq.Status)
+	w.Header().Set("X-Asynquery-Created", aq.CreatedAt.Format(time.RFC3339))
+	if aq.UpdatedAt.Valid {
+		w.Header().Set("X-Asynquery-Updated", aq.UpdatedAt.Time.Format(time.RFC3339))
+	}
+	if aq.UploadID != "" {
+		w.Header().Set("X-Asynquery-Upload-Id", aq.UploadID)
+	}
+
+	PollsTotal.Inc()
+
 	switch aq.Status {
 	case models.AsynqueryStatusSucceeded:
 		w.WriteHeader(http.StatusOK)
@@ -179,6 +192,10 @@ func (h QueryHandler) Get(w http.ResponseWriter, r *http.Request) {
 			rpcerrors.Write(w, errors.Err(aq.Error))
 		}
 	default:
+		if time.Since(aq.CreatedAt) > staleQueryThreshold {
+			PollsStale.Inc()
+			log.Info("stale query detected", "age", time.Since(aq.CreatedAt).String())
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

@@ -49,11 +49,21 @@ var (
 		Namespace: ns,
 		Name:      "commit_enqueue_failed_total",
 	})
+	PollsTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: ns,
+		Name:      "polls_total",
+	})
+	PollsStale = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: ns,
+		Name:      "polls_stale_total",
+		Help:      "Polls that hit a query stuck in processing for over 5 minutes",
+	})
 )
 
 func registerMetrics() {
 	prometheus.MustRegister(
 		InternalErrors, QueriesSent, QueriesCompleted, QueriesFailed, QueriesErrored,
 		DraftsCreated, CommitsTotal, CommitEnqueueFailed,
+		PollsTotal, PollsStale,
 	)
 }

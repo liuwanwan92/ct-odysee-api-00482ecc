@@ -390,7 +390,7 @@ func (h Handler) Status(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write(pq.Response.JSON)
 	case models.PublishQueryStatusFailed:
-		if pq.Response.IsZero() {
+		if !pq.Response.IsZero() {
 			w.Write(pq.Response.JSON)
 		} else {
 			rpcerrors.Write(w, errors.Err(pq.Error))
