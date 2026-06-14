@@ -109,3 +109,7 @@ func (l *Launcher) Start() error {
 func (l *Launcher) Shutdown() {
 	l.manager.Shutdown()
 }
+
+func (l *Launcher) Manager() *CallManager {
+	return l.manager
+}

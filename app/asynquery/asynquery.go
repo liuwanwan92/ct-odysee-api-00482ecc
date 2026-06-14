@@ -86,6 +86,10 @@ func (m *CallManager) NewCaller(userID int) *Caller {
 	return &Caller{manager: m, userID: userID}
 }
 
+func (m *CallManager) DB() *sql.DB {
+	return m.db
+}
+
 func (m *CallManager) Start() error {
 	onceMetrics.Do(registerMetrics)
 	m.queue.AddHandler(tasks.ForkliftUploadDone, m.HandleMerge)
